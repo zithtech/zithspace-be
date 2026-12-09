@@ -601,6 +601,9 @@ const startServer = async () => {
         // Employee onboarding invite table (raw-SQL module, idempotent)
         const { ensureOnboardingSchema } = require("@/db/onboardingSchema");
         await ensureOnboardingSchema();
+        // Test Scopes project_id column + backfill (idempotent)
+        const { ensureTestScopeSchema } = require("@/db/testScopeSchema");
+        await ensureTestScopeSchema();
         // Performance Report tables (raw-SQL module, idempotent)
         const { ensurePerformanceReportSchema } = require("@/modules/performance-report/db/schema");
         await ensurePerformanceReportSchema();
