@@ -1,4 +1,5 @@
 import pool from "../config/dbpool";
+import { syncTestScopeProjectName } from "../db/testScopeSchema";
 
 export interface ProjectOverviewData {
   project: {
@@ -593,9 +594,21 @@ export class ProjectOverviewModel {
 
     if (fields.length === 0) return null;
 
+    let oldName: string | null = null;
+    if (data.name) {
+      const prev = await pool.query(`SELECT name FROM projects WHERE id = $1 AND tenant_id = $2`, [id, tenantId]);
+      oldName = prev.rows[0]?.name ?? null;
+    }
+
     const query = `UPDATE projects SET ${fields.join(', ')}, updated_at = NOW() WHERE id = $1 AND tenant_id = $2 RETURNING *`;
     const res = await pool.query(query, values);
-    return res.rows[0];
+    const updated = res.rows[0];
+    if (data.name && updated) {
+      await syncTestScopeProjectName(tenantId, id, oldName, updated.name).catch((err) =>
+        console.error("Failed to sync test scope project name:", err)
+      );
+    }
+    return updated;
   }
 
   static async delete(id: string, tenantId: string): Promise<boolean> {

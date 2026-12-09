@@ -7,6 +7,71 @@ import { RBACService } from '../modules/rbac/rbac.service';
 import { Permissions } from '../types/permissions';
 import { prisma } from '../config/database';
 
+/** Resolves a project by ID or name within a tenant so scopes always bind to projects.id. */
+async function resolveScopeProject(
+  tenantId: string,
+  projectId: any,
+  productName: any,
+): Promise<{ id: string; name: string } | null> {
+  const id = String(projectId ?? '').trim();
+  const name = String(productName ?? '').trim();
+  if (!id && !name) return null;
+
+  const { rows } = await pool.query(
+    `SELECT id, name
+       FROM projects
+      WHERE tenant_id::text = $1::text
+        AND (($2::text <> '' AND id = $2::text)
+             OR ($3::text <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3::text))))
+      LIMIT 1`,
+    [tenantId, id, name],
+  );
+  return rows.length > 0 ? { id: rows[0].id, name: rows[0].name } : null;
+}
+
+/** Returns the project IDs and names the user does NOT have access to in this tenant. */
+async function getInaccessibleProjects(
+  tenantId: string,
+  userId: string,
+  userRole: string,
+): Promise<{ ids: string[]; names: string[] }> {
+  const hasManagePermission = await RBACService.hasPermission(userId, tenantId, Permissions.PROJECT_MANAGE, userRole);
+  const userProjectsQuery: any = {
+    tenantId,
+    status: { notIn: ["ARCHIVED", "DELETED", "archived", "deleted"] },
+  };
+  if (!hasManagePermission) {
+    userProjectsQuery.OR = [
+      { projectManagerId: userId },
+      { members: { some: { userId } } },
+    ];
+  }
+  const [userProjects, allProjects] = await Promise.all([
+    prisma.project.findMany({ where: userProjectsQuery, select: { id: true } }),
+    prisma.project.findMany({ where: { tenantId }, select: { id: true, name: true } }),
+  ]);
+  const userProjectIds = new Set(userProjects.map((p: any) => p.id));
+  const inaccessible = allProjects.filter((p: any) => !userProjectIds.has(p.id));
+  return {
+    ids: inaccessible.map((p: any) => p.id),
+    names: inaccessible.map((p: any) => p.name).filter(Boolean),
+  };
+}
+
+/** Keeps `details.product` aligned with the authoritative `projects.name` when joined. */
+function normalizeScopeRow(row: any): any {
+  if (!row) return row;
+  if (row.project_name) {
+    const detailsObj = typeof row.details === 'string'
+      ? (() => { try { return JSON.parse(row.details); } catch { return {}; } })()
+      : (row.details || {});
+    if (detailsObj.product !== row.project_name) {
+      row.details = { ...detailsObj, product: row.project_name };
+    }
+  }
+  return row;
+}
+
 export const getTestScopes = async (req: Request, res: Response) => {
   try {
     const tenantId = (req as any).user?.tenantId;
@@ -25,7 +90,10 @@ export const getTestScopes = async (req: Request, res: Response) => {
       priority,
       qa_owner,
       product,
+      project_id,
+      projectId,
       allowed_products,
+      allowed_project_ids,
       sortBy = 'created_at',
       sortOrder = 'desc',
       isApproval,
@@ -35,51 +103,32 @@ export const getTestScopes = async (req: Request, res: Response) => {
     const limit = parseInt(pageSize as string) || 10;
     const offset = (parseInt(page as string) - 1) * limit;
 
-    // Determine inaccessible projects
-    const hasManagePermission = await RBACService.hasPermission(userId, tenantId, Permissions.PROJECT_MANAGE, userRole);
-    const userProjectsQuery: any = {
+    const { ids: inaccessibleProjectIds, names: inaccessibleProjectNames } = await getInaccessibleProjects(
       tenantId,
-      status: { notIn: ["ARCHIVED", "DELETED", "archived", "deleted"] },
-    };
-    if (!hasManagePermission) {
-      userProjectsQuery.OR = [
-        { projectManagerId: userId },
-        { members: { some: { userId } } },
-      ];
-    }
-    const userProjects = await prisma.project.findMany({
-      where: userProjectsQuery,
-      select: { id: true }
-    });
-    const userProjectIds = userProjects.map((p: any) => p.id);
-
-    const allProjects = await prisma.project.findMany({
-      where: { tenantId },
-      select: { id: true, name: true }
-    });
-    const inaccessibleProjectNames = allProjects
-      .filter((p: any) => !userProjectIds.includes(p.id))
-      .map((p: any) => p.name);
+      userId,
+      userRole,
+    );
 
     const selectColumns = summary === 'true'
-      ? 'id, tenant_id, name, type, priority, status, qa_owner, start_date, end_date, created_at, updated_at'
-      : '*';
+      ? 's.id, s.tenant_id, s.name, s.type, s.priority, s.status, s.qa_owner, s.start_date, s.end_date, s.project_id, p.name AS project_name, s.created_at, s.updated_at'
+      : 's.*, p.name AS project_name';
 
-    let query = `SELECT ${selectColumns} FROM qa_test_scopes WHERE tenant_id = $1`;
-    let countQuery = `SELECT COUNT(*) FROM qa_test_scopes WHERE tenant_id = $1`;
+    const joinClause = `LEFT JOIN projects p ON p.id = s.project_id AND p.tenant_id::text = s.tenant_id::text`;
+    let query = `SELECT ${selectColumns} FROM qa_test_scopes s ${joinClause} WHERE s.tenant_id = $1`;
+    let countQuery = `SELECT COUNT(*) FROM qa_test_scopes s ${joinClause} WHERE s.tenant_id = $1`;
     const params: any[] = [tenantId];
     let paramIndex = 2;
 
-    if (inaccessibleProjectNames.length > 0) {
-      query += ` AND (details->>'product' IS NULL OR details->>'product' != ALL($${paramIndex}))`;
-      countQuery += ` AND (details->>'product' IS NULL OR details->>'product' != ALL($${paramIndex}))`;
-      params.push(inaccessibleProjectNames);
-      paramIndex++;
+    if (inaccessibleProjectIds.length > 0) {
+      query += ` AND ((s.project_id IS NOT NULL AND s.project_id != ALL($${paramIndex}::text[])) OR (s.project_id IS NULL AND (s.details->>'product' IS NULL OR s.details->>'product' != ALL($${paramIndex + 1}::text[]))))`;
+      countQuery += ` AND ((s.project_id IS NOT NULL AND s.project_id != ALL($${paramIndex}::text[])) OR (s.project_id IS NULL AND (s.details->>'product' IS NULL OR s.details->>'product' != ALL($${paramIndex + 1}::text[]))))`;
+      params.push(inaccessibleProjectIds, inaccessibleProjectNames);
+      paramIndex += 2;
     }
 
     if (isApproval === 'true') {
-      query += ` AND details->'approvalWorkflow'->>'user' = $${paramIndex} AND status != 'Draft'`;
-      countQuery += ` AND details->'approvalWorkflow'->>'user' = $${paramIndex} AND status != 'Draft'`;
+      query += ` AND s.details->'approvalWorkflow'->>'user' = $${paramIndex} AND s.status != 'Draft'`;
+      countQuery += ` AND s.details->'approvalWorkflow'->>'user' = $${paramIndex} AND s.status != 'Draft'`;
       params.push(userId);
       paramIndex++;
     }
@@ -89,14 +138,14 @@ export const getTestScopes = async (req: Request, res: Response) => {
         .map(s => String(s).trim())
         .filter(Boolean);
       if (statusArr.length === 1) {
-        query += ` AND LOWER(REPLACE(status, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
-        countQuery += ` AND LOWER(REPLACE(status, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
+        query += ` AND LOWER(REPLACE(s.status, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
+        countQuery += ` AND LOWER(REPLACE(s.status, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
         params.push(statusArr[0]);
         paramIndex++;
       } else if (statusArr.length > 1) {
         const placeholders = statusArr.map(() => `LOWER(REPLACE($${paramIndex++}, ' ', '_'))`).join(',');
-        query += ` AND LOWER(REPLACE(status, ' ', '_')) IN (${placeholders})`;
-        countQuery += ` AND LOWER(REPLACE(status, ' ', '_')) IN (${placeholders})`;
+        query += ` AND LOWER(REPLACE(s.status, ' ', '_')) IN (${placeholders})`;
+        countQuery += ` AND LOWER(REPLACE(s.status, ' ', '_')) IN (${placeholders})`;
         params.push(...statusArr);
       }
     }
@@ -106,14 +155,14 @@ export const getTestScopes = async (req: Request, res: Response) => {
         .map(p => String(p).trim())
         .filter(Boolean);
       if (priorityArr.length === 1) {
-        query += ` AND LOWER(REPLACE(priority, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
-        countQuery += ` AND LOWER(REPLACE(priority, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
+        query += ` AND LOWER(REPLACE(s.priority, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
+        countQuery += ` AND LOWER(REPLACE(s.priority, ' ', '_')) = LOWER(REPLACE($${paramIndex}, ' ', '_'))`;
         params.push(priorityArr[0]);
         paramIndex++;
       } else if (priorityArr.length > 1) {
         const placeholders = priorityArr.map(() => `LOWER(REPLACE($${paramIndex++}, ' ', '_'))`).join(',');
-        query += ` AND LOWER(REPLACE(priority, ' ', '_')) IN (${placeholders})`;
-        countQuery += ` AND LOWER(REPLACE(priority, ' ', '_')) IN (${placeholders})`;
+        query += ` AND LOWER(REPLACE(s.priority, ' ', '_')) IN (${placeholders})`;
+        countQuery += ` AND LOWER(REPLACE(s.priority, ' ', '_')) IN (${placeholders})`;
         params.push(...priorityArr);
       }
     }
@@ -123,14 +172,14 @@ export const getTestScopes = async (req: Request, res: Response) => {
         .map(o => String(o).trim())
         .filter(Boolean);
       if (ownerArr.length === 1) {
-        query += ` AND qa_owner = $${paramIndex}`;
-        countQuery += ` AND qa_owner = $${paramIndex}`;
+        query += ` AND s.qa_owner = $${paramIndex}`;
+        countQuery += ` AND s.qa_owner = $${paramIndex}`;
         params.push(ownerArr[0]);
         paramIndex++;
       } else if (ownerArr.length > 1) {
         const placeholders = ownerArr.map(() => `$${paramIndex++}`).join(',');
-        query += ` AND qa_owner IN (${placeholders})`;
-        countQuery += ` AND qa_owner IN (${placeholders})`;
+        query += ` AND s.qa_owner IN (${placeholders})`;
+        countQuery += ` AND s.qa_owner IN (${placeholders})`;
         params.push(...ownerArr);
       }
     }
@@ -144,15 +193,15 @@ export const getTestScopes = async (req: Request, res: Response) => {
         const conditions: string[] = [];
         timelineArr.forEach(t => {
           if (t === 'overdue') {
-            conditions.push(`(end_date IS NOT NULL AND end_date < CURRENT_DATE)`);
+            conditions.push(`(s.end_date IS NOT NULL AND s.end_date < CURRENT_DATE)`);
           } else if (t === 'soon') {
-            conditions.push(`(end_date >= CURRENT_DATE AND end_date <= CURRENT_DATE + INTERVAL '7 days')`);
+            conditions.push(`(s.end_date >= CURRENT_DATE AND s.end_date <= CURRENT_DATE + INTERVAL '7 days')`);
           } else if (t === 'upcoming') {
-            conditions.push(`(start_date > CURRENT_DATE)`);
+            conditions.push(`(s.start_date > CURRENT_DATE)`);
           } else if (t === 'active') {
-            conditions.push(`(start_date <= CURRENT_DATE AND (end_date IS NULL OR end_date >= CURRENT_DATE))`);
+            conditions.push(`(s.start_date <= CURRENT_DATE AND (s.end_date IS NULL OR s.end_date >= CURRENT_DATE))`);
           } else if (t === 'undated') {
-            conditions.push(`(start_date IS NULL AND end_date IS NULL)`);
+            conditions.push(`(s.start_date IS NULL AND s.end_date IS NULL)`);
           }
         });
         if (conditions.length > 0) {
@@ -164,49 +213,79 @@ export const getTestScopes = async (req: Request, res: Response) => {
     }
 
     // Restrict visibility to scopes belonging to the user's accessible projects.
-    // The frontend passes allowed_products as a comma-separated list of project names
-    // the current user is a member of. Scopes with no product set are always visible.
-    if (allowed_products && isApproval !== 'true') {
-      const names = (allowed_products as string)
-        .split(',')
-        .map(n => n.trim().toLowerCase())
-        .filter(Boolean);
-      if (names.length > 0) {
-        // Build placeholders for the IN clause
-        const placeholders = names.map(() => `$${paramIndex++}`).join(',');
-        const clause = ` AND (
-          details->>'product' IS NULL OR 
-          details->>'product' = '' OR 
-          LOWER(details->>'product') IN (${placeholders}) OR
-          details->'approvalWorkflow'->>'user' = $${paramIndex} OR
-          LOWER(qa_owner) = LOWER($${paramIndex + 1})
-        )`;
+    // Supports both project IDs (preferred, immutable) and project names (legacy).
+    if ((allowed_products || allowed_project_ids) && isApproval !== 'true') {
+      const allowedIds = allowed_project_ids
+        ? String(allowed_project_ids).split(',').map(id => id.trim()).filter(Boolean)
+        : [];
+      const names = allowed_products
+        ? String(allowed_products).split(',').map(n => n.trim().toLowerCase()).filter(Boolean)
+        : [];
+
+      if (allowedIds.length > 0 || names.length > 0) {
+        const matchBranches: string[] = [
+          `(s.project_id IS NULL AND (s.details->>'product' IS NULL OR s.details->>'product' = ''))`,
+        ];
+        if (allowedIds.length > 0) {
+          matchBranches.push(`s.project_id = ANY($${paramIndex}::text[])`);
+          params.push(allowedIds);
+          paramIndex++;
+        }
+        if (names.length > 0) {
+          const placeholders = names.map(() => `$${paramIndex++}`).join(',');
+          matchBranches.push(`LOWER(COALESCE(p.name, s.details->>'product')) IN (${placeholders})`);
+          params.push(...names);
+        }
+        matchBranches.push(`s.details->'approvalWorkflow'->>'user' = $${paramIndex}`);
+        matchBranches.push(`LOWER(s.qa_owner) = LOWER($${paramIndex + 1})`);
+        params.push(userId, userName);
+        paramIndex += 2;
+
+        const clause = ` AND (${matchBranches.join(' OR ')})`;
         query += clause;
         countQuery += clause;
-        params.push(...names, userId, userName);
-        paramIndex += 2;
       }
     }
 
-    if (product) {
-      query += ` AND LOWER(details->>'product') = LOWER($${paramIndex})`;
-      countQuery += ` AND LOWER(details->>'product') = LOWER($${paramIndex})`;
+    const requestedProjectId = String(project_id ?? projectId ?? '').trim();
+    if (requestedProjectId) {
+      const resolvedProj = await resolveScopeProject(tenantId, requestedProjectId, product);
+      const fallbackName = String(product || resolvedProj?.name || '').trim();
+      const orphanFallback = `(s.project_id IS NULL AND COALESCE(NULLIF(TRIM(s.details->>'product'), ''), '') <> '' AND NOT EXISTS (SELECT 1 FROM projects p2 WHERE p2.tenant_id::text = s.tenant_id::text AND LOWER(TRIM(p2.name)) = LOWER(TRIM(s.details->>'product'))))`;
+      if (fallbackName) {
+        query += ` AND (s.project_id = $${paramIndex} OR (s.project_id IS NULL AND LOWER(s.details->>'product') = LOWER($${paramIndex + 1})) OR ${orphanFallback})`;
+        countQuery += ` AND (s.project_id = $${paramIndex} OR (s.project_id IS NULL AND LOWER(s.details->>'product') = LOWER($${paramIndex + 1})) OR ${orphanFallback})`;
+        params.push(requestedProjectId, fallbackName);
+        paramIndex += 2;
+      } else {
+        query += ` AND (s.project_id = $${paramIndex} OR ${orphanFallback})`;
+        countQuery += ` AND (s.project_id = $${paramIndex} OR ${orphanFallback})`;
+        params.push(requestedProjectId);
+        paramIndex++;
+      }
+    } else if (product) {
+      query += ` AND LOWER(COALESCE(p.name, s.details->>'product')) = LOWER($${paramIndex})`;
+      countQuery += ` AND LOWER(COALESCE(p.name, s.details->>'product')) = LOWER($${paramIndex})`;
       params.push(product);
       paramIndex++;
     }
 
     if (search) {
       const searchStr = `%${search}%`;
-      query += ` AND (name ILIKE $${paramIndex} OR type ILIKE $${paramIndex} OR details->>'product' ILIKE $${paramIndex})`;
-      countQuery += ` AND (name ILIKE $${paramIndex} OR type ILIKE $${paramIndex} OR details->>'product' ILIKE $${paramIndex})`;
+      query += ` AND (s.name ILIKE $${paramIndex} OR s.type ILIKE $${paramIndex} OR COALESCE(p.name, s.details->>'product') ILIKE $${paramIndex})`;
+      countQuery += ` AND (s.name ILIKE $${paramIndex} OR s.type ILIKE $${paramIndex} OR COALESCE(p.name, s.details->>'product') ILIKE $${paramIndex})`;
       params.push(searchStr);
       paramIndex++;
     }
 
-    const validSortCols = ['name', 'created_at', 'end_date'];
-    const orderCol = validSortCols.includes(sortBy as string) ? (sortBy as string) : 'created_at';
+    const validSortCols: Record<string, string> = {
+      name: 's.name',
+      created_at: 's.created_at',
+      end_date: 's.end_date',
+    };
+    const orderCol = validSortCols[sortBy as string] || 's.created_at';
     const orderDir = sortOrder === 'asc' ? 'ASC' : 'DESC';
-    const nullsOrder = orderDir === 'ASC' ? 'NULLS LAST' : 'NULLS LAST';
+    const nullsOrder = 'NULLS LAST';
 
     query += ` ORDER BY ${orderCol} ${orderDir} ${nullsOrder} LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
 
@@ -218,7 +297,7 @@ export const getTestScopes = async (req: Request, res: Response) => {
 
     res.status(200).json({
       success: true,
-      data: rows,
+      data: rows.map(normalizeScopeRow),
       pagination: {
         total,
         page: parseInt(page as string),
@@ -240,7 +319,10 @@ export const getTestScope = async (req: Request, res: Response) => {
     }
     const { id } = req.params;
     const { rows } = await pool.query(
-      `SELECT * FROM qa_test_scopes WHERE id = $1 AND tenant_id = $2`,
+      `SELECT s.*, p.name AS project_name
+         FROM qa_test_scopes s
+         LEFT JOIN projects p ON p.id = s.project_id AND p.tenant_id::text = s.tenant_id::text
+        WHERE s.id = $1 AND s.tenant_id = $2`,
       [id, tenantId]
     );
 
@@ -248,7 +330,7 @@ export const getTestScope = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Test Scope not found' });
     }
 
-    res.status(200).json({ success: true, data: rows[0] });
+    res.status(200).json({ success: true, data: normalizeScopeRow(rows[0]) });
   } catch (error) {
     console.error('Error fetching test scope:', error);
     res.status(500).json({ success: false, error: 'Internal Server Error' });
@@ -262,7 +344,7 @@ export const createTestScope = async (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
 
-    const { name, type, priority, status, qa_owner, start_date, end_date, details } = req.body;
+    const { name, type, priority, status, qa_owner, start_date, end_date, details, project_id, projectId } = req.body || {};
 
     const trimmedName = typeof name === 'string' ? name.trim() : '';
     if (!trimmedName) {
@@ -272,16 +354,26 @@ export const createTestScope = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Test Scope name cannot exceed 255 characters' });
     }
 
+    const detailsObj = details && typeof details === 'object' ? details : {};
+    const resolvedProject = await resolveScopeProject(
+      tenantId,
+      project_id ?? projectId ?? detailsObj.projectId,
+      detailsObj.product,
+    );
+    const normalizedDetails = resolvedProject
+      ? { ...detailsObj, product: resolvedProject.name }
+      : detailsObj;
+
     const { rows } = await pool.query(
-      `INSERT INTO qa_test_scopes (tenant_id, name, type, priority, status, qa_owner, start_date, end_date, details) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [tenantId, trimmedName, type, priority, status, qa_owner, start_date || null, end_date || null, details || {}]
+      `INSERT INTO qa_test_scopes (tenant_id, name, type, priority, status, qa_owner, start_date, end_date, details, project_id) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      [tenantId, trimmedName, type, priority, status, qa_owner, start_date || null, end_date || null, normalizedDetails, resolvedProject?.id || null]
     );
 
     // The modules named on a scope are the workspace's module list — keep the
     // two in step rather than making someone add them twice. They are filed
     // under the scope's own product, since a module belongs to a project.
-    await registerModuleNames(tenantId, details?.modules, details?.product).catch(err =>
+    await registerModuleNames(tenantId, normalizedDetails.modules, normalizedDetails.product).catch(err =>
       console.error('Failed to register scope modules:', err));
 
     recordTransaction({
@@ -296,11 +388,6 @@ export const createTestScope = async (req: Request, res: Response) => {
       entityLabel: trimmedName,
       afterData: rows[0],
     });
-    // The modules named on a scope are the workspace's module list — keep the
-    // two in step rather than making someone add them twice. They are filed
-    // under the scope's own product, since a module belongs to a project.
-    await registerModuleNames(tenantId, details?.modules, details?.product).catch(err =>
-      console.error('Failed to register scope modules:', err));
 
     res.status(201).json({ success: true, data: rows[0] });
   } catch (error) {
@@ -317,7 +404,7 @@ export const updateTestScope = async (req: Request, res: Response) => {
     if (!tenantId) return res.status(401).json({ success: false, error: 'Unauthorized' });
 
     console.log('UpdateTestScope called with id:', id, 'body:', req.body);
-    const { name, type, priority, status, qa_owner, start_date, end_date, details } = req.body || {};
+    const { name, type, priority, status, qa_owner, start_date, end_date, details, project_id, projectId } = req.body || {};
 
     let trimmedName: string | undefined = undefined;
     if (name !== undefined) {
@@ -343,9 +430,26 @@ export const updateTestScope = async (req: Request, res: Response) => {
       }
     }
 
+    const { rows: oldRows } = await pool.query(`SELECT * FROM qa_test_scopes WHERE id = $1 AND tenant_id = $2`, [id, tenantId]);
+    if (oldRows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Test Scope not found' });
+    }
+    const oldScope = oldRows[0];
+
+    const detailsObj = details && typeof details === 'object' ? details : {};
+    const requestedProjId = project_id ?? projectId ?? detailsObj.projectId;
+    const resolvedProject = await resolveScopeProject(
+      tenantId,
+      requestedProjId ?? (detailsObj.product === undefined || detailsObj.product === oldScope.details?.product ? oldScope.project_id : null),
+      detailsObj.product,
+    );
+    const normalizedDetails = resolvedProject
+      ? { ...detailsObj, product: resolvedProject.name }
+      : detailsObj;
+
     const query = `UPDATE qa_test_scopes 
-       SET name = $1, type = $2, priority = $3, status = $4, qa_owner = $5, start_date = $6, end_date = $7, details = $8, updated_at = NOW()
-       WHERE id = $9 AND tenant_id = $10 RETURNING *`;
+       SET name = $1, type = $2, priority = $3, status = $4, qa_owner = $5, start_date = $6, end_date = $7, details = $8, project_id = $9, updated_at = NOW()
+       WHERE id = $10 AND tenant_id = $11 RETURNING *`;
 
     const params = [
       trimmedName !== undefined ? trimmedName : (name || null),
@@ -355,17 +459,12 @@ export const updateTestScope = async (req: Request, res: Response) => {
       qa_owner || null,
       start_date || null,
       end_date || null,
-      details || {},
+      normalizedDetails,
+      resolvedProject?.id ?? null,
       id,
       tenantId
     ];
     console.log('Executing query with params:', params);
-
-    const { rows: oldRows } = await pool.query(`SELECT * FROM qa_test_scopes WHERE id = $1 AND tenant_id = $2`, [id, tenantId]);
-    if (oldRows.length === 0) {
-      return res.status(404).json({ success: false, error: 'Test Scope not found' });
-    }
-    const oldScope = oldRows[0];
 
     const { rows } = await pool.query(query, params);
     console.log('Update result rows:', rows.length);
@@ -373,10 +472,6 @@ export const updateTestScope = async (req: Request, res: Response) => {
     if (rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Test Scope not found' });
     }
-
-    // Modules added while editing join the workspace's module list too.
-    await registerModuleNames(tenantId, details?.modules, details?.product).catch(err =>
-      console.error('Failed to register scope modules:', err));
 
     const updatedScope = rows[0];
     const diff = diffShallow(oldScope, updatedScope);
@@ -402,7 +497,7 @@ export const updateTestScope = async (req: Request, res: Response) => {
     }
 
     // Modules added while editing join the workspace's module list too.
-    await registerModuleNames(tenantId, details?.modules, details?.product).catch(err =>
+    await registerModuleNames(tenantId, normalizedDetails.modules, normalizedDetails.product).catch(err =>
       console.error('Failed to register scope modules:', err));
 
     res.status(200).json({ success: true, data: updatedScope });
@@ -754,47 +849,42 @@ export const getTestScopesStats = async (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
 
-    // Determine inaccessible projects
-    const hasManagePermission = await RBACService.hasPermission(userId, tenantId, Permissions.PROJECT_MANAGE, userRole);
-    const userProjectsQuery: any = {
+    const { ids: inaccessibleProjectIds, names: inaccessibleProjectNames } = await getInaccessibleProjects(
       tenantId,
-      status: { notIn: ["ARCHIVED", "DELETED", "archived", "deleted"] },
-    };
-    if (!hasManagePermission) {
-      userProjectsQuery.OR = [
-        { projectManagerId: userId },
-        { members: { some: { userId } } },
-      ];
-    }
-    const userProjects = await prisma.project.findMany({
-      where: userProjectsQuery,
-      select: { id: true }
-    });
-    const userProjectIds = userProjects.map((p: any) => p.id);
+      userId,
+      userRole,
+    );
 
-    const allProjects = await prisma.project.findMany({
-      where: { tenantId },
-      select: { id: true, name: true }
-    });
-    const inaccessibleProjectNames = allProjects
-      .filter((p: any) => !userProjectIds.includes(p.id))
-      .map((p: any) => p.name);
-
-    let whereClause = `WHERE tenant_id = $1`;
+    const statsJoinClause = `LEFT JOIN projects p ON p.id = s.project_id AND p.tenant_id::text = s.tenant_id::text`;
+    let whereClause = `WHERE s.tenant_id = $1`;
     const baseParams: any[] = [tenantId];
     let paramIndex = 2;
 
-    if (inaccessibleProjectNames.length > 0) {
-      whereClause += ` AND (details->>'product' IS NULL OR details->>'product' != ALL($${paramIndex}))`;
-      baseParams.push(inaccessibleProjectNames);
-      paramIndex++;
+    if (inaccessibleProjectIds.length > 0) {
+      whereClause += ` AND ((s.project_id IS NOT NULL AND s.project_id != ALL($${paramIndex}::text[])) OR (s.project_id IS NULL AND (s.details->>'product' IS NULL OR s.details->>'product' != ALL($${paramIndex + 1}::text[]))))`;
+      baseParams.push(inaccessibleProjectIds, inaccessibleProjectNames);
+      paramIndex += 2;
     }
 
     // QA Space reads one project at a time, so the tiles have to count that
     // project's scopes rather than the whole tenant's.
+    const requestedProjectId = String(req.query.project_id ?? req.query.projectId ?? '').trim();
     const product = String(req.query.product ?? '').trim();
-    if (product) {
-      whereClause += ` AND LOWER(details->>'product') = LOWER($${paramIndex})`;
+    if (requestedProjectId) {
+      const resolvedProj = await resolveScopeProject(tenantId, requestedProjectId, product);
+      const fallbackName = String(product || resolvedProj?.name || '').trim();
+      const orphanFallback = `(s.project_id IS NULL AND COALESCE(NULLIF(TRIM(s.details->>'product'), ''), '') <> '' AND NOT EXISTS (SELECT 1 FROM projects p2 WHERE p2.tenant_id::text = s.tenant_id::text AND LOWER(TRIM(p2.name)) = LOWER(TRIM(s.details->>'product'))))`;
+      if (fallbackName) {
+        whereClause += ` AND (s.project_id = $${paramIndex} OR (s.project_id IS NULL AND LOWER(s.details->>'product') = LOWER($${paramIndex + 1})) OR ${orphanFallback})`;
+        baseParams.push(requestedProjectId, fallbackName);
+        paramIndex += 2;
+      } else {
+        whereClause += ` AND (s.project_id = $${paramIndex} OR ${orphanFallback})`;
+        baseParams.push(requestedProjectId);
+        paramIndex++;
+      }
+    } else if (product) {
+      whereClause += ` AND LOWER(COALESCE(p.name, s.details->>'product')) = LOWER($${paramIndex})`;
       baseParams.push(product);
       paramIndex++;
     }
@@ -805,12 +895,12 @@ export const getTestScopesStats = async (req: Request, res: Response) => {
         .map(o => String(o).trim())
         .filter(Boolean);
       if (ownerArr.length === 1) {
-        whereClause += ` AND qa_owner = $${paramIndex}`;
+        whereClause += ` AND s.qa_owner = $${paramIndex}`;
         baseParams.push(ownerArr[0]);
         paramIndex++;
       } else if (ownerArr.length > 1) {
         const placeholders = ownerArr.map(() => `$${paramIndex++}`).join(',');
-        whereClause += ` AND qa_owner IN (${placeholders})`;
+        whereClause += ` AND s.qa_owner IN (${placeholders})`;
         baseParams.push(...ownerArr);
       }
     }
@@ -824,16 +914,17 @@ export const getTestScopesStats = async (req: Request, res: Response) => {
     const statsQuery = `
       SELECT 
         COUNT(*)::int AS "totalScopes",
-        COUNT(CASE WHEN status = 'Approved' THEN 1 END)::int AS "approved",
-        COUNT(CASE WHEN status = 'In Review' THEN 1 END)::int AS "inReview",
-        COUNT(CASE WHEN status = 'Draft' THEN 1 END)::int AS "inDraft",
-        COUNT(CASE WHEN status = 'Rejected' THEN 1 END)::int AS "rejected",
-        COUNT(CASE WHEN details->'approvalWorkflow'->>'user' = $${userParamIdx} AND status != 'Draft' THEN 1 END)::int AS "pendingApprovals",
-        COUNT(CASE WHEN status = 'In Review' THEN 1 END)::int AS "routedForApproval",
-        COUNT(CASE WHEN status = 'Draft' AND end_date IS NULL THEN 1 END)::int AS "draftNoDueDate",
-        COUNT(CASE WHEN end_date IS NOT NULL AND end_date < CURRENT_DATE THEN 1 END)::int AS "overdueCount",
-        COUNT(CASE WHEN LOWER(qa_owner) = LOWER($${userNameParamIdx}) THEN 1 END)::int AS "mineScopes"
-      FROM qa_test_scopes
+        COUNT(CASE WHEN s.status = 'Approved' THEN 1 END)::int AS "approved",
+        COUNT(CASE WHEN s.status = 'In Review' THEN 1 END)::int AS "inReview",
+        COUNT(CASE WHEN s.status = 'Draft' THEN 1 END)::int AS "inDraft",
+        COUNT(CASE WHEN s.status = 'Rejected' THEN 1 END)::int AS "rejected",
+        COUNT(CASE WHEN s.details->'approvalWorkflow'->>'user' = $${userParamIdx} AND s.status != 'Draft' THEN 1 END)::int AS "pendingApprovals",
+        COUNT(CASE WHEN s.status = 'In Review' THEN 1 END)::int AS "routedForApproval",
+        COUNT(CASE WHEN s.status = 'Draft' AND s.end_date IS NULL THEN 1 END)::int AS "draftNoDueDate",
+        COUNT(CASE WHEN s.end_date IS NOT NULL AND s.end_date < CURRENT_DATE THEN 1 END)::int AS "overdueCount",
+        COUNT(CASE WHEN LOWER(s.qa_owner) = LOWER($${userNameParamIdx}) THEN 1 END)::int AS "mineScopes"
+      FROM qa_test_scopes s
+      ${statsJoinClause}
       ${whereClause}
     `;
 
@@ -842,13 +933,14 @@ export const getTestScopesStats = async (req: Request, res: Response) => {
     const yearlyYearIdx = baseParams.length + 1;
     const yearlyQuery = `
       SELECT 
-        EXTRACT(MONTH FROM created_at)::int AS month_num,
+        EXTRACT(MONTH FROM s.created_at)::int AS month_num,
         COUNT(*)::int AS count
-      FROM qa_test_scopes
+      FROM qa_test_scopes s
+      ${statsJoinClause}
       ${whereClause}
-        AND created_at IS NOT NULL
-        AND EXTRACT(YEAR FROM created_at) = $${yearlyYearIdx}
-      GROUP BY EXTRACT(MONTH FROM created_at)
+        AND s.created_at IS NOT NULL
+        AND EXTRACT(YEAR FROM s.created_at) = $${yearlyYearIdx}
+      GROUP BY EXTRACT(MONTH FROM s.created_at)
     `;
 
     const [statsResult, yearlyResult] = await Promise.all([

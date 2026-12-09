@@ -1,6 +1,7 @@
 import { Response } from 'express';
 // [RAW QUERY] — tenantAwarePrisma fully removed; all DB calls use pool.query() (pg)
 import pool from '@/config/dbpool';
+import { syncTestScopeProjectName } from '@/db/testScopeSchema';
 import {
     AuthRequest,
     ApiResponse,
@@ -2166,6 +2167,12 @@ export class ClientV2Controller {
             if (startDate) { projectSets.push(`start_date = $${pIdx++}`); projectValues.push(new Date(startDate)); }
             if (endDate !== undefined) { projectSets.push(`end_date = $${pIdx++}`); projectValues.push(endDate ? new Date(endDate) : null); }
 
+            let oldProjectName: string | null = null;
+            if (name) {
+                const prevRes = await pool.query(`SELECT name FROM projects WHERE id = $1 AND tenant_id = $2`, [projectId, req.tenantId]);
+                oldProjectName = prevRes.rows[0]?.name ?? null;
+            }
+
             let project: any = null;
             if (projectSets.length > 0) {
                 projectSets.push(`updated_at = NOW()`);
@@ -2175,6 +2182,11 @@ export class ClientV2Controller {
                     projectValues
                 );
                 project = mapRowToProject(projectRes.rows[0]);
+                if (name && project) {
+                    await syncTestScopeProjectName(req.tenantId, projectId, oldProjectName, project.name).catch((err) =>
+                        console.error('Failed to sync test scope project name:', err)
+                    );
+                }
             } else {
                 const projectRes = await pool.query(`SELECT * FROM projects WHERE id = $1`, [projectId]);
                 project = projectRes.rows.length > 0 ? mapRowToProject(projectRes.rows[0]) : null;
