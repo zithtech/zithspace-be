@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ClientV2Controller = void 0;
 // [RAW QUERY] — tenantAwarePrisma fully removed; all DB calls use pool.query() (pg)
 const dbpool_1 = __importDefault(require("@/config/dbpool"));
+const testScopeSchema_1 = require("@/db/testScopeSchema");
 const r2Client_1 = require("@/utils/r2Client");
 const EntitlementService_1 = require("@/services/EntitlementService");
 const socketService_1 = require("@/services/socketService");
@@ -1950,12 +1951,20 @@ class ClientV2Controller {
                 projectSets.push(`end_date = $${pIdx++}`);
                 projectValues.push(endDate ? new Date(endDate) : null);
             }
+            let oldProjectName = null;
+            if (name) {
+                const prevRes = await dbpool_1.default.query(`SELECT name FROM projects WHERE id = $1 AND tenant_id = $2`, [projectId, req.tenantId]);
+                oldProjectName = prevRes.rows[0]?.name ?? null;
+            }
             let project = null;
             if (projectSets.length > 0) {
                 projectSets.push(`updated_at = NOW()`);
                 projectValues.push(projectId);
                 const projectRes = await dbpool_1.default.query(`UPDATE projects SET ${projectSets.join(', ')} WHERE id = $${pIdx} RETURNING *`, projectValues);
                 project = mapRowToProject(projectRes.rows[0]);
+                if (name && project) {
+                    await (0, testScopeSchema_1.syncTestScopeProjectName)(req.tenantId, projectId, oldProjectName, project.name).catch((err) => console.error('Failed to sync test scope project name:', err));
+                }
             }
             else {
                 const projectRes = await dbpool_1.default.query(`SELECT * FROM projects WHERE id = $1`, [projectId]);

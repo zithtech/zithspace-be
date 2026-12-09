@@ -23,6 +23,7 @@ import {
   EntityType,
 } from "@/utils/transactionHistory";
 import { randomUUID } from "crypto";
+import { syncTestScopeProjectName } from "@/db/testScopeSchema";
 
 export class ProjectController {
   /**
@@ -665,6 +666,12 @@ export class ProjectController {
           },
         },
       });
+
+      if (updates.name && updates.name !== existingProject.name) {
+        await syncTestScopeProjectName(req.tenantId, id, existingProject.name, project.name).catch((err) =>
+          console.error("Failed to sync test scope project name:", err)
+        );
+      }
 
       {
         const trackedKeys = [

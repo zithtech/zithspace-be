@@ -12,6 +12,7 @@ const rbac_service_1 = require("@/modules/rbac/rbac.service");
 const permissions_1 = require("@/types/permissions");
 const transactionHistory_1 = require("@/utils/transactionHistory");
 const crypto_1 = require("crypto");
+const testScopeSchema_1 = require("@/db/testScopeSchema");
 class ProjectController {
     /**
      * Get all projects with filtering and pagination (tenant-aware)
@@ -573,6 +574,9 @@ class ProjectController {
                     },
                 },
             });
+            if (updates.name && updates.name !== existingProject.name) {
+                await (0, testScopeSchema_1.syncTestScopeProjectName)(req.tenantId, id, existingProject.name, project.name).catch((err) => console.error("Failed to sync test scope project name:", err));
+            }
             {
                 const trackedKeys = [
                     "name",
