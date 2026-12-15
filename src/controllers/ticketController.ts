@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { prisma } from "@/config/database";
 import pool from "@/config/dbpool";
+import { generateNextTicketNumber } from "@/utils/ticketNumberGenerator";
 import {
   AuthRequest,
   ApiResponse,
@@ -513,120 +514,96 @@ export class TicketController {
         }
       }
 
-      // Generate ticket number with retry logic to handle race conditions and collisions
-      let ticket;
+      // Atomically generate ticket number and insert ticket inside a PostgreSQL transaction
       let ticketNumber = "";
-      let attempts = 0;
-      const maxAttempts = 10;
+      let newTicketId = "";
 
-      const prefix = project.code || "TKT";
-      const cleanPrefix = prefix.replace(new RegExp(`^${req.tenantId}_`), '');
-      const pattern1 = `${prefix}-%`;
-      const pattern2 = `${cleanPrefix}-%`;
+      const metadata: any = {
+        parentTickets,
+        releasePlan,
+      };
 
-      // Find the highest ticket sequence for this project or any ticket with this prefix in this tenant
-      // Using raw SQL MAX on numeric suffix for reliable numeric ordering
-      const seqResult = await prisma.$queryRaw<{ next_seq: number }[]>`
-        SELECT COALESCE(
-          MAX((regexp_match(ticket_number, '-(\\d+)$'))[1]::int),
-          0
-        ) + 1 AS next_seq
-        FROM tickets
-        WHERE tenant_id = ${req.tenantId}
-          AND (
-            project_id = ${projectId}
-            OR ticket_number LIKE ${pattern1}
-            OR ticket_number LIKE ${pattern2}
-          )
-          AND ticket_number ~ '-\\d+$'
-      `;
-      let currentSeq = seqResult[0]?.next_seq ?? 1;
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
 
-      while (attempts < maxAttempts) {
-        attempts++;
-
-        ticketNumber = `${prefix}-${String(currentSeq).padStart(4, "0")}`;
-
-        // Verify if ticketNumber is already taken in the tenant
-        const existingTicket = await prisma.ticket.findFirst({
-          where: {
-            tenantId: req.tenantId,
-            ticketNumber,
-          },
-          select: { id: true },
+        ticketNumber = await generateNextTicketNumber(client, {
+          tenantId: req.tenantId!,
+          projectId,
+          rawProjectCode: project.code,
+          defaultPrefix: "TKT",
+          stripTenantPrefix: false,
         });
 
-        if (existingTicket) {
-          console.warn(`Ticket number ${ticketNumber} already exists in tenant. Advancing sequence to ${currentSeq + 1}...`);
-          currentSeq++;
-          continue;
-        }
+        newTicketId = randomUUID();
+        await client.query(
+          `INSERT INTO tickets (
+             id, tenant_id, title, description, project_id, status, priority, type,
+             platform, stack, task_level, story_point, estimate_hours,
+             assignee_id, report_to_id, created_by_id, parent_tickets, parent_id,
+             start_date, end_date, due_date, tags, metadata, ticket_number, updated_at
+           )
+           VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8,
+             $9, $10, $11, $12, $13,
+             $14, $15, $16, $17::text[], $18,
+             $19, $20, $21, $22::text[], $23::jsonb, $24, NOW()
+           )`,
+          [
+            newTicketId,
+            req.tenantId!,
+            title,
+            sanitizedDescription,
+            projectId,
+            status ? status.toLowerCase() : "not_started",
+            priority,
+            ticketType,
+            platform || "Development",
+            stack || null,
+            taskLevel || "Medium",
+            storyPoint || 1,
+            estimateHours || 0,
+            assigneeId || null,
+            reportToId || null,
+            req.user!.id,
+            parentTickets || [],
+            parentId || null,
+            req.body.startDate ? new Date(req.body.startDate) : null,
+            req.body.endDate ? new Date(req.body.endDate) : null,
+            dueDate ? new Date(dueDate) : null,
+            tags || [],
+            JSON.stringify(metadata),
+            ticketNumber,
+          ]
+        );
 
-        try {
-          // Prepare metadata for additional fields not in schema
-          const metadata: any = {
-            parentTickets,
-            releasePlan,
-          };
-
-          // Create ticket with fields at root level (matching Prisma schema)
-          ticket = await prisma.ticket.create({
-            data: {
-              tenantId: req.tenantId,
-              title,
-              description: sanitizedDescription,
-              projectId,
-              status: status ? status.toLowerCase() : "not_started",
-              priority,
-              type: ticketType,
-              platform: platform || "Development",
-              stack: stack || null,
-              taskLevel: taskLevel || "Medium",
-              storyPoint: storyPoint || 1,
-              estimateHours: estimateHours || 0,
-              assigneeId: assigneeId || null,
-              reportToId: reportToId || null,
-              createdById: req.user!.id,
-              parentTickets: parentTickets || [],
-              parentId: parentId || null,
-              startDate: req.body.startDate ? new Date(req.body.startDate) : null,
-              endDate: req.body.endDate ? new Date(req.body.endDate) : null,
-              dueDate: dueDate ? new Date(dueDate) : null,
-              tags,
-              metadata,
-              ticketNumber,
-            },
-            include: {
-              createdBy: {
-                select: { id: true, name: true, workEmail: true, position: true, avatarUrl: true },
-              },
-              assignee: {
-                select: { id: true, name: true, workEmail: true, position: true, avatarUrl: true },
-              },
-              reportTo: {
-                select: { id: true, name: true, workEmail: true, position: true, avatarUrl: true },
-              },
-              project: {
-                select: { id: true, name: true, code: true, description: true },
-              },
-            },
-          });
-
-          // If creation succeeded, break the retry loop
-          break;
-        } catch (error: any) {
-          // Check if it's a unique constraint error on ticketNumber
-          if (error.code === 'P2002' && error.meta?.target?.includes('ticket_number')) {
-            console.warn(`Ticket number collision on ${ticketNumber}, attempt ${attempts}/${maxAttempts}. Advancing sequence...`);
-            currentSeq++;
-            if (attempts >= maxAttempts) {
-              throw error; // Max attempts reached
-            }
-            continue; // Try again with the incremented number
-          }
-          throw error; // Rethrow other errors
-        }
+        await client.query("COMMIT");
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch((rbErr) => {
+          console.error("createTicket rollback error:", rbErr);
+        });
+        throw txErr;
+      } finally {
+        client.release();
       }
+
+      const ticket = await prisma.ticket.findUniqueOrThrow({
+        where: { id: newTicketId },
+        include: {
+          createdBy: {
+            select: { id: true, name: true, workEmail: true, position: true, avatarUrl: true },
+          },
+          assignee: {
+            select: { id: true, name: true, workEmail: true, position: true, avatarUrl: true },
+          },
+          reportTo: {
+            select: { id: true, name: true, workEmail: true, position: true, avatarUrl: true },
+          },
+          project: {
+            select: { id: true, name: true, code: true, description: true },
+          },
+        },
+      });
 
       socketService.emitToTenant(req.tenantId, "ticket:created", ticket);
 
