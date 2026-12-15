@@ -23,6 +23,7 @@ import {
   EntityType,
 } from "@/utils/transactionHistory";
 import { RBACService } from "@/modules/rbac/rbac.service";
+import { generateNextTicketNumber } from "@/utils/ticketNumberGenerator";
 
 // ============================================================================
 // Helpers
@@ -3169,31 +3170,18 @@ export class BugListController {
           );
         }
 
-        // Generate ticket number for project (use the existing tenant-wide pattern)
+        // Generate ticket number atomically for project (tenant-wide unique constraint)
         const projectRes = await client.query(
           `SELECT code FROM projects WHERE id = $1 AND tenant_id = $2`,
           [projectId, req.tenantId],
         );
-        const rawCode = projectRes.rows[0]?.code;
-        const projectCode = rawCode ? rawCode.replace(`${req.tenantId}_`, '') : "TKT";
-
-        // Sequence is per-project: pull MAX(numeric tail) for tickets sharing
-        // this project's prefix. Doing this inside the open transaction means
-        // tickets inserted earlier in this same loop are visible, so each
-        // iteration produces a fresh number.
-        const seqRes = await client.query(
-          `SELECT COALESCE(
-                    MAX((regexp_match(ticket_number, '-(\\d+)$'))[1]::int),
-                    0
-                  ) + 1 AS next_seq
-             FROM tickets
-            WHERE tenant_id = $1
-              AND project_id = $2
-              AND ticket_number ~ '-\\d+$'`,
-          [req.tenantId, projectId],
-        );
-        const nextSeq: number = seqRes.rows[0]?.next_seq ?? 1;
-        const ticketNumber = `${projectCode}-${String(nextSeq).padStart(4, "0")}`;
+        const ticketNumber = await generateNextTicketNumber(client, {
+          tenantId: req.tenantId!,
+          projectId,
+          rawProjectCode: projectRes.rows[0]?.code,
+          defaultPrefix: "TKT",
+          stripTenantPrefix: true,
+        });
 
         // `description` is now sent as HTML from the frontend, so append
         // acceptanceCriteria as HTML as well to keep the viewer rendering correctly.
@@ -3738,30 +3726,30 @@ export class BugListController {
         const newHistory = [...currentHistory, historyEntry];
 
         // 3. Create new ticket
-        const oldTicketRes = await client.query(`SELECT project_id, sprint_plan_id, release_plan_id, epic_id FROM tickets WHERE id = $1`, [bug.ticket_id]);
+        const oldTicketRes = await client.query(
+          `SELECT project_id, sprint_plan_id, release_plan_id, epic_id
+           FROM tickets
+           WHERE id = $1 AND tenant_id = $2`,
+          [bug.ticket_id, tenantId]
+        );
         if (oldTicketRes.rows.length === 0) throw new Error("Old ticket not found");
         const projectId = oldTicketRes.rows[0].project_id;
         const sprintPlanId = oldTicketRes.rows[0].sprint_plan_id || null;
         const releasePlanId = oldTicketRes.rows[0].release_plan_id || null;
         const epicId = oldTicketRes.rows[0].epic_id || null;
-        
-        const projectRes = await client.query(`SELECT code FROM projects WHERE id = $1`, [projectId]);
-        const rawCode = projectRes.rows.length > 0 ? projectRes.rows[0].code : "TCK";
-        const projectCode = rawCode ? rawCode.replace(`${tenantId}_`, '') : "TCK";
 
-        const seqRes = await client.query(
-          `SELECT COALESCE(
-                  MAX((regexp_match(ticket_number, '-\\d+$'))[1]::int),
-                  0
-                ) + 1 AS next_seq
-           FROM tickets
-           WHERE tenant_id = $1
-             AND project_id = $2
-             AND ticket_number ~ '-\\d+$'`,
-          [tenantId, projectId],
+        const projectRes = await client.query(
+          `SELECT code FROM projects WHERE id = $1 AND tenant_id = $2`,
+          [projectId, tenantId]
         );
-        const nextSeq = seqRes.rows[0].next_seq;
-        const newTicketNumber = `${projectCode}-${String(nextSeq).padStart(4, "0")}`;
+        const rawCode = projectRes.rows.length > 0 ? projectRes.rows[0].code : null;
+        const newTicketNumber = await generateNextTicketNumber(client, {
+          tenantId,
+          projectId,
+          rawProjectCode: rawCode,
+          defaultPrefix: "TCK",
+          stripTenantPrefix: true,
+        });
         const newTicketId = randomUUID();
 
         const title = `[Recurring] ${bug.title}`;
@@ -3824,7 +3812,9 @@ export class BugListController {
       const updatedBug = await loadBugWithChildren(bugId, tenantId);
       res.json({ success: true, data: updatedBug });
     } catch (err: any) {
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK").catch((rbErr) => {
+        console.error("markBugAsRecurring rollback error:", rbErr);
+      });
       console.error("markBugAsRecurring error:", err);
       bad(res, 500, err.message || "Failed to mark bug as recurring");
     } finally {
